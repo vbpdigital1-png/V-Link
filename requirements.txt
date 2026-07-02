@@ -1,0 +1,8 @@
+fastapi==0.136.0
+uvicorn[standard]==0.44.0
+supabase==2.31.0
+postgrest==2.31.0
+httpx==0.28.1
+anthropic==0.40.0
+python-dotenv==1.2.2
+pydantic==2.13.2
