@@ -19,10 +19,9 @@ from pydantic import BaseModel
 from database import get_supabase_client
 from security import get_api_key
 
-# TODO: GOOGLE_PLACES_API_KEY is read here and drives the primary urgent-vendor
-#        lookup, but it isn't listed in .env.example or the README's env section.
-#        Document it (and note the feature degrades to the local_vendors DB fallback
-#        when unset) so deployers know the Google Places path exists and how to enable it.
+# Optional. Drives the primary urgent-vendor lookup via Google Places; when unset,
+# find_vendor_via_google_places() no-ops and the code falls back to the local_vendors
+# DB. Documented in .env.example and the README env section.
 GOOGLE_PLACES_API_KEY = os.getenv("GOOGLE_PLACES_API_KEY", "")
 
 _CATEGORY_TO_SEARCH_TERM: dict[str, str] = {

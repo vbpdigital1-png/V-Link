@@ -19,6 +19,7 @@ function calls — no HTTP hops. This is intentional and critical.
 """
 
 import html
+import re
 import uuid
 from datetime import datetime, timezone, timedelta
 
@@ -54,16 +55,21 @@ CONVERSE_HISTORY_LIMIT = 10  # last N messages fed to Sonnet as context
 # Public entry point
 # ===========================================================================
 
-async def handle_inbound_message(phone: str, text: str) -> None:
+async def handle_inbound_message(phone: str, text: str) -> bool:
     """
     Process one inbound WhatsApp message for a guest.
     Called from routers/whatsapp.py as a BackgroundTask.
     Never raises — all errors are caught and logged internally.
+
+    Returns True on success, False if processing raised. The caller uses this to
+    release the message-dedup claim on failure so Meta's retry is re-processed.
     """
     try:
         await _handle(phone, text.strip())
+        return True
     except Exception as exc:
         print(f"[flow_engine] Unhandled error for phone (masked): {type(exc).__name__}: {exc}")
+        return False
 
 
 # ===========================================================================
@@ -355,6 +361,7 @@ async def _handle_unverified_ask_manager_name(supabase, session: dict, phone: st
             session_id=session["id"],
         )
         ctx["approving_chat_id"] = chat_id
+        ctx["approval_requested_at"] = datetime.now(timezone.utc).isoformat()
 
     supabase.table("bot_sessions").update({
         "context": ctx,
@@ -370,18 +377,65 @@ async def _handle_unverified_ask_manager_name(supabase, session: dict, phone: st
     await send_whatsapp_message(phone, reply)
 
 
+APPROVAL_REMINDER_HOURS = 2
+
+
 async def _handle_unverified_awaiting_approval(supabase, session: dict, phone: str, text: str) -> None:
+    """
+    Guest re-messaged while waiting on manager APPROVE/DENY. If it's been longer
+    than APPROVAL_REMINDER_HOURS since the request (or last reminder), re-notify
+    the manager so nobody is silently stranded on an unanswered request.
+    """
     from routers.whatsapp import send_whatsapp_message
 
-    # TODO: a guest sits in this state indefinitely if the manager never sends
-    #       APPROVE/DENY — there is no timeout, reminder, or path to re-notify.
-    #       Add an expiry (e.g. re-prompt or auto-escalate to the fallback chat
-    #       after N hours) so unapproved guests aren't silently stranded.
-    reply = (
-        "⏳ Your access request is still being reviewed by the property manager. "
-        "We'll message you here as soon as they respond. "
-        "If it's urgent, please contact them directly."
-    )
+    ctx = session.get("context") or {}
+    requested_at = ctx.get("approval_requested_at")
+
+    should_renotify = True
+    if requested_at:
+        try:
+            req_dt = datetime.fromisoformat(requested_at.replace("Z", "+00:00"))
+            should_renotify = (
+                datetime.now(timezone.utc) - req_dt >= timedelta(hours=APPROVAL_REMINDER_HOURS)
+            )
+        except Exception:
+            should_renotify = True  # unparseable timestamp — allow a reminder
+
+    if should_renotify:
+        chat_id = ctx.get("approving_chat_id") or _get_fallback_telegram_chat_id()
+        if chat_id:
+            reminder = (
+                f"⏰ <b>Reminder — Guest still awaiting access approval</b>\n\n"
+                f"  Name: {_esc(ctx.get('collected_name', 'unknown'))}\n"
+                f"  Property: {_esc(ctx.get('collected_property', 'unknown'))}\n"
+                f"  Messaging from: {_esc(phone)}\n\n"
+                f"They've messaged again. Reply <b>APPROVE</b> to grant access "
+                f"or <b>DENY</b> to dismiss."
+            )
+            await notify_manager_telegram(
+                chat_id=chat_id,
+                message=reminder,
+                guest_phone=phone,
+                session_id=session["id"],
+            )
+            ctx["approval_requested_at"] = datetime.now(timezone.utc).isoformat()
+            supabase.table("bot_sessions").update(
+                {"context": ctx}
+            ).eq("id", session["id"]).execute()
+            session["context"] = ctx
+
+        reply = (
+            "⏳ Thanks for your patience — I've just sent the property manager "
+            "another reminder about your access request. They'll respond here as "
+            "soon as they can. If it's urgent, please contact them directly."
+        )
+    else:
+        reply = (
+            "⏳ Your access request is still being reviewed by the property manager. "
+            "We'll message you here as soon as they respond. "
+            "If it's urgent, please contact them directly."
+        )
+
     await send_whatsapp_message(phone, reply)
 
 
@@ -477,7 +531,7 @@ async def _handle_main_menu(supabase, session: dict, phone: str, text: str) -> N
             {"current_step": "other_freeform"}
         ).eq("id", session["id"]).execute()
 
-        history = _get_recent_messages(supabase, phone)
+        history = _get_history_for_converse(supabase, phone, text)
         result = await claude_handler.converse(
             recent_messages=history,
             session_context=ctx,
@@ -630,12 +684,9 @@ async def _handle_converse(
     from routers.whatsapp import send_whatsapp_message
 
     ctx = session.get("context") or {}
-    # TODO: the current inbound message was already written to guest_conversations by
-    #       _handle() before routing here, so _get_recent_messages() returns it as the
-    #       last row — then converse() appends current_user_message again, duplicating
-    #       the guest's turn in the prompt. Exclude the just-logged message from history
-    #       (or don't pass current_user_message separately) so Claude sees each turn once.
-    history = _get_recent_messages(supabase, phone)
+    # The current inbound was already logged by _handle(), so it's the trailing
+    # user turn in history; drop it here since converse() appends it again.
+    history = _get_history_for_converse(supabase, phone, text)
 
     result = await claude_handler.converse(
         recent_messages=history,
@@ -897,39 +948,68 @@ def _get_recent_messages(supabase, phone: str) -> list[dict]:
         return []
 
 
+def _get_history_for_converse(supabase, phone: str, current_text: str) -> list[dict]:
+    """
+    Like _get_recent_messages, but drops the trailing user turn when it is the
+    current inbound message (which _handle() logs before routing here). converse()
+    appends current_user_message itself, so leaving it in history would duplicate
+    the guest's latest turn in the prompt.
+    """
+    history = _get_recent_messages(supabase, phone)
+    if (
+        history
+        and history[-1]["role"] == "user"
+        and history[-1]["content"].strip() == current_text.strip()
+    ):
+        return history[:-1]
+    return history
+
+
 # ===========================================================================
 # Helpers
 # ===========================================================================
 
+# Numeric menu selections take priority and must be an exact/leading match so a
+# digit embedded in free-form text ("I have 1 broken lamp") doesn't mis-route.
+_MENU_NUMERIC = {
+    "1": "wifi",
+    "2": "checkin",
+    "3": "booking",
+    "4": "report_problem",
+    "5": "speak_manager",
+}
+
+# Keyword fallbacks — matched on word boundaries (ordered by menu priority).
+_MENU_KEYWORDS: list[tuple[str, set[str]]] = [
+    ("wifi", {"wifi", "wi-fi", "wi fi", "password", "internet", "network"}),
+    ("checkin", {"check-in", "checkin", "check in", "instructions", "access", "keys", "door"}),
+    ("booking", {"booking", "reservation", "details", "my booking", "dates"}),
+    ("report_problem", {"problem", "issue", "broken", "not working", "report", "maintenance", "help"}),
+    ("speak_manager", {"manager", "speak", "human", "person", "talk", "contact", "call"}),
+]
+
+
 def _parse_menu_choice(text: str) -> str:
     """
     Map guest reply to one of the 5 menu options or 'other'.
-    Accepts numeric (1-5) and keyword matches (case-insensitive).
+
+    Numeric selections (exact "1"-"5", or a leading "1." / "2)" etc.) win first.
+    Otherwise keywords are matched on word boundaries so a substring inside a larger
+    word — or a stray digit inside a sentence — doesn't trigger a false positive.
     """
     t = text.strip().lower()
 
-    # TODO: the `any(k in t for k in ...)` substring match below is too loose, especially
-    #       for the single-digit keys "1".."5". A message like "I have 1 broken lamp"
-    #       contains "1" and matches WiFi before ever reaching the problem branch; any
-    #       free-form sentence containing an embedded digit is mis-routed. Match the exact
-    #       numeric choice separately (e.g. t == "1"), and use word-boundary matching for
-    #       keywords so substrings inside larger words don't trigger false positives.
-    wifi_keywords = {"1", "wifi", "wi-fi", "wi fi", "password", "internet", "network"}
-    checkin_keywords = {"2", "check-in", "checkin", "check in", "instructions", "access", "keys", "door"}
-    booking_keywords = {"3", "booking", "reservation", "details", "my booking", "dates"}
-    problem_keywords = {"4", "problem", "issue", "broken", "not working", "report", "maintenance", "help"}
-    manager_keywords = {"5", "manager", "speak", "human", "person", "talk", "contact", "call"}
+    # Exact numeric choice, or a leading number token like "1", "1.", "2)".
+    if t in _MENU_NUMERIC:
+        return _MENU_NUMERIC[t]
+    leading = re.match(r"^\s*([1-5])\b", t)
+    if leading:
+        return _MENU_NUMERIC[leading.group(1)]
 
-    if t in wifi_keywords or any(k in t for k in wifi_keywords):
-        return "wifi"
-    if t in checkin_keywords or any(k in t for k in checkin_keywords):
-        return "checkin"
-    if t in booking_keywords or any(k in t for k in booking_keywords):
-        return "booking"
-    if t in problem_keywords or any(k in t for k in problem_keywords):
-        return "report_problem"
-    if t in manager_keywords or any(k in t for k in manager_keywords):
-        return "speak_manager"
+    for choice, keywords in _MENU_KEYWORDS:
+        for kw in keywords:
+            if re.search(rf"\b{re.escape(kw)}\b", t):
+                return choice
     return "other"
 
 

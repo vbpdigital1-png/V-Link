@@ -33,9 +33,6 @@ Matching strategy:
 """
 
 import hmac
-import html  # TODO: imported but unused in this module — remove it, or actually escape
-             #       manager_text before embedding it in the HTML-parse-mode Telegram
-             #       payloads / WhatsApp replies below (see _process_update / _approve_guest).
 import os
 import re
 import httpx
@@ -115,13 +112,21 @@ def _verify_telegram_secret(request: Request) -> bool:
 
 
 async def _process_update(update: dict) -> None:
-    """Extract the manager's reply and forward it to the guest on WhatsApp."""
-    # TODO: telegram_webhook() calls this without a try/except, but _approve_guest()
-    #       and _find_session_by_phone() issue raw Supabase calls that can raise. An
-    #       unhandled exception here bubbles up to a 500 response, which breaks the
-    #       "always return 200" contract in the docstring and triggers Telegram retries
-    #       (and duplicate guest approvals). Wrap the body so processing errors are
-    #       logged but the endpoint still returns 200.
+    """
+    Extract the manager's reply and forward it to the guest on WhatsApp.
+
+    Wraps all processing so that a raised exception (e.g. a Supabase call in
+    _approve_guest / _find_session_by_phone) is logged but never propagates —
+    telegram_webhook() must always return 200 or Telegram will retry the update
+    and, for APPROVE, could re-grant access twice.
+    """
+    try:
+        await _process_update_inner(update)
+    except Exception as exc:
+        print(f"[telegram_relay] Error processing update ({type(exc).__name__}): {exc}")
+
+
+async def _process_update_inner(update: dict) -> None:
     message = update.get("message")
     if not message:
         return  # Not a message update (could be edited_message, callback_query, etc.)
@@ -302,33 +307,65 @@ async def _approve_guest(update: dict, guest_phone: str, manager_text: str) -> N
     print(f"[telegram_relay] Guest approved by manager — access granted (phone masked)")
 
 
+_PROPERTY_SELECT = (
+    "id, property_name, wifi_name, wifi_password, check_in_instructions, "
+    "manager_id, managers(telegram_chat_id)"
+)
+
+
 def _lookup_property_by_name(name_input: str) -> dict | None:
     """
-    Find a property row by name (case-insensitive partial match).
-    Also joins managers to get telegram_chat_id.
-    Returns the property row dict or None.
+    Find a property row by name for the APPROVE flow.
+
+    Because a wrong match leaks another unit's WiFi/check-in details, this refuses
+    to guess: it tries an exact case-insensitive match first, then a contains match
+    only as a fallback, and returns None if the name is blank or matches more than
+    one property (the manager is then asked to disambiguate rather than binding the
+    guest to an arbitrary "first" row).
+
+    Also joins managers to get telegram_chat_id. Returns the property row or None.
     """
-    # TODO: this does an unbounded ilike "%name%" match and grabs the first row, so an
-    #       APPROVE can bind a guest to the wrong property when names overlap (e.g.
-    #       "Sea Breeze" vs "Sea Breeze 2") — silently leaking another property's WiFi
-    #       and check-in details. Match more strictly, and if more than one row matches
-    #       ask the manager to disambiguate instead of picking arbitrarily.
+    name_input = (name_input or "").strip()
+    if not name_input:
+        return None
+
     supabase = get_supabase_client()
     try:
+        # 1. Exact case-insensitive match (ilike with no wildcards).
         res = (
             supabase.table("properties")
-            .select("id, property_name, wifi_name, wifi_password, check_in_instructions, manager_id, managers(telegram_chat_id)")
-            .ilike("property_name", f"%{name_input}%")
+            .select(_PROPERTY_SELECT)
+            .ilike("property_name", name_input)
             .eq("is_active", True)
-            .limit(1)
+            .limit(2)
             .execute()
         )
-        if res.data:
-            row = res.data[0]
-            mgr = row.pop("managers", {}) or {}
-            row["telegram_chat_id"] = mgr.get("telegram_chat_id")
-            return row
-        return None
+        rows = res.data or []
+
+        # 2. Fall back to a contains match only if the exact match found nothing.
+        if not rows:
+            res = (
+                supabase.table("properties")
+                .select(_PROPERTY_SELECT)
+                .ilike("property_name", f"%{name_input}%")
+                .eq("is_active", True)
+                .limit(2)
+                .execute()
+            )
+            rows = res.data or []
+
+        if len(rows) != 1:
+            if len(rows) > 1:
+                print(
+                    f"[telegram_relay] Ambiguous property name matched "
+                    f"{len(rows)}+ properties — refusing to guess for APPROVE"
+                )
+            return None
+
+        row = rows[0]
+        mgr = row.pop("managers", {}) or {}
+        row["telegram_chat_id"] = mgr.get("telegram_chat_id")
+        return row
     except Exception as exc:
         print(f"[telegram_relay] Property lookup failed: {exc}")
         return None

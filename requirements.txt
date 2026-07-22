@@ -1,7 +1,4 @@
-# TODO: test-only dependencies (pytest, and httpx/starlette TestClient extras) are
-#        not pinned here, yet CI (.github/workflows/python-app.yml) runs `pytest`.
-#        Add them to a requirements-dev.txt (or a [dev] extra) so `pip install` in CI
-#        and locally installs a known-good test toolchain instead of whatever floats in.
+# Runtime dependencies. Test-only tooling lives in requirements-dev.txt.
 fastapi==0.136.0
 uvicorn[standard]==0.44.0
 supabase==2.31.0

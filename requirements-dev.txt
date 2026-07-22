@@ -1,0 +1,8 @@
+# Development / test dependencies.
+# Install with: pip install -r requirements.txt -r requirements-dev.txt
+#
+# CI (.github/workflows/python-app.yml) installs both files before running pytest,
+# so the test toolchain is pinned rather than resolved to "whatever floats in".
+-r requirements.txt
+
+pytest==9.1.1
