@@ -126,6 +126,11 @@ async def verify_guest_by_info(
     Secondary verification by property name + guest name (+ optional phone).
     Returns the same dict shape as verify_guest_by_phone.
     """
+    # TODO: booking_phone is accepted (and collected from the guest in the unverified
+    #       flow) but never used in the query below — verification succeeds on
+    #       property + name alone. This weakens the manual check: two guests with
+    #       similar names at the same property could cross-match. Incorporate
+    #       booking_phone into the filter (or require it) to tighten identity proof.
     supabase = get_supabase_client()
     try:
         res = (

@@ -1,3 +1,11 @@
+# TODO: coverage gaps — these tests exercise routing/auth at the HTTP edge only.
+#        The core bot logic is untested: flow_engine's state machine (verification,
+#        menu routing, escalation cooldown, session expiry/reset, STOP/START opt-out),
+#        claude_handler's JSON parsing + fallback paths, and telegram_relay's APPROVE
+#        flow. Add unit tests for these with the Supabase client and Claude calls mocked.
+# TODO: no CI env var wires ENVIRONMENT=development, so the fail-closed webhook paths
+#        (missing-secret rejection) are never asserted. Add tests that omit the secrets
+#        and confirm requests are rejected in production mode.
 import hashlib
 import hmac
 import json

@@ -1,5 +1,11 @@
 -- bot_sessions.sql
 -- Create the bot_sessions table to manage WhatsApp bot state.
+--
+-- TODO: this file is superseded by migrations/add_bot_sessions_and_dedup.sql and is
+--       now out of date — it omits the `opted_out` column the app writes to (see
+--       flow_engine.py STOP handling), so running THIS script alone produces a schema
+--       the code will error against. Delete this duplicate and keep migrations/ as the
+--       single source of truth, or regenerate it from the migration.
 
 CREATE TABLE bot_sessions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

@@ -33,7 +33,9 @@ Matching strategy:
 """
 
 import hmac
-import html
+import html  # TODO: imported but unused in this module — remove it, or actually escape
+             #       manager_text before embedding it in the HTML-parse-mode Telegram
+             #       payloads / WhatsApp replies below (see _process_update / _approve_guest).
 import os
 import re
 import httpx
@@ -114,6 +116,12 @@ def _verify_telegram_secret(request: Request) -> bool:
 
 async def _process_update(update: dict) -> None:
     """Extract the manager's reply and forward it to the guest on WhatsApp."""
+    # TODO: telegram_webhook() calls this without a try/except, but _approve_guest()
+    #       and _find_session_by_phone() issue raw Supabase calls that can raise. An
+    #       unhandled exception here bubbles up to a 500 response, which breaks the
+    #       "always return 200" contract in the docstring and triggers Telegram retries
+    #       (and duplicate guest approvals). Wrap the body so processing errors are
+    #       logged but the endpoint still returns 200.
     message = update.get("message")
     if not message:
         return  # Not a message update (could be edited_message, callback_query, etc.)
@@ -300,6 +308,11 @@ def _lookup_property_by_name(name_input: str) -> dict | None:
     Also joins managers to get telegram_chat_id.
     Returns the property row dict or None.
     """
+    # TODO: this does an unbounded ilike "%name%" match and grabs the first row, so an
+    #       APPROVE can bind a guest to the wrong property when names overlap (e.g.
+    #       "Sea Breeze" vs "Sea Breeze 2") — silently leaking another property's WiFi
+    #       and check-in details. Match more strictly, and if more than one row matches
+    #       ask the manager to disambiguate instead of picking arbitrarily.
     supabase = get_supabase_client()
     try:
         res = (

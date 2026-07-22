@@ -281,6 +281,13 @@ def _is_duplicate(message_id: str) -> bool:
     If the insert fails with a unique-constraint violation, it's a duplicate.
     Returns True if duplicate, False if first time seeing this ID.
     """
+    # TODO: this table grows forever — nothing purges old rows. The migration notes
+    #       "rows older than 48h are safe to purge" but no cron/cleanup job exists.
+    #       Add a scheduled delete (pg_cron or an app task) or the table and its index
+    #       will grow unbounded and slow every insert over time.
+    # TODO: dedup is not atomic with processing — the row is inserted here, but if the
+    #       BackgroundTask later crashes the message is marked "seen" yet never handled,
+    #       and Meta's retry is skipped. Consider marking complete only after processing.
     supabase = get_supabase_client()
     try:
         supabase.table("whatsapp_message_dedup").insert(
@@ -310,6 +317,11 @@ def _extract_messages(payload: dict) -> list[dict]:
                 messages = value.get("messages", [])
                 for msg in messages:
                     if msg.get("type") != "text":
+                        # TODO: non-text inbound (image, audio, location, button/list
+                        #       replies, interactive) is dropped silently — the guest
+                        #       gets no acknowledgement and may think the bot is broken.
+                        #       At minimum reply "I can only read text messages right now";
+                        #       button/list reply types should be mapped to menu choices.
                         continue  # Skip non-text for v1
                     results.append({
                         "phone": msg.get("from"),

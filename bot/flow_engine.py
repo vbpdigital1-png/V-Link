@@ -373,6 +373,10 @@ async def _handle_unverified_ask_manager_name(supabase, session: dict, phone: st
 async def _handle_unverified_awaiting_approval(supabase, session: dict, phone: str, text: str) -> None:
     from routers.whatsapp import send_whatsapp_message
 
+    # TODO: a guest sits in this state indefinitely if the manager never sends
+    #       APPROVE/DENY — there is no timeout, reminder, or path to re-notify.
+    #       Add an expiry (e.g. re-prompt or auto-escalate to the fallback chat
+    #       after N hours) so unapproved guests aren't silently stranded.
     reply = (
         "⏳ Your access request is still being reviewed by the property manager. "
         "We'll message you here as soon as they respond. "
@@ -626,6 +630,11 @@ async def _handle_converse(
     from routers.whatsapp import send_whatsapp_message
 
     ctx = session.get("context") or {}
+    # TODO: the current inbound message was already written to guest_conversations by
+    #       _handle() before routing here, so _get_recent_messages() returns it as the
+    #       last row — then converse() appends current_user_message again, duplicating
+    #       the guest's turn in the prompt. Exclude the just-logged message from history
+    #       (or don't pass current_user_message separately) so Claude sees each turn once.
     history = _get_recent_messages(supabase, phone)
 
     result = await claude_handler.converse(
@@ -899,6 +908,12 @@ def _parse_menu_choice(text: str) -> str:
     """
     t = text.strip().lower()
 
+    # TODO: the `any(k in t for k in ...)` substring match below is too loose, especially
+    #       for the single-digit keys "1".."5". A message like "I have 1 broken lamp"
+    #       contains "1" and matches WiFi before ever reaching the problem branch; any
+    #       free-form sentence containing an embedded digit is mis-routed. Match the exact
+    #       numeric choice separately (e.g. t == "1"), and use word-boundary matching for
+    #       keywords so substrings inside larger words don't trigger false positives.
     wifi_keywords = {"1", "wifi", "wi-fi", "wi fi", "password", "internet", "network"}
     checkin_keywords = {"2", "check-in", "checkin", "check in", "instructions", "access", "keys", "door"}
     booking_keywords = {"3", "booking", "reservation", "details", "my booking", "dates"}

@@ -33,6 +33,10 @@ CREATE POLICY "deny_all_bot_sessions" ON bot_sessions
 -- ============================================================
 -- 2. WhatsApp message-ID deduplication table
 -- Rows older than 48 h are safe to purge (cron or manual cleanup)
+-- TODO: no automated purge exists yet — add a pg_cron job (or scheduled task) to
+--       DELETE FROM whatsapp_message_dedup WHERE received_at < now() - interval '48 hours';
+--       otherwise this table grows without bound. Same applies to expired bot_sessions
+--       rows (last_active_at well past SESSION_TTL_HOURS) — add a cleanup for those too.
 -- ============================================================
 CREATE TABLE IF NOT EXISTS whatsapp_message_dedup (
   message_id   TEXT PRIMARY KEY,

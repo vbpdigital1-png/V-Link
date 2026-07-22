@@ -78,6 +78,11 @@ async def lifespan(app: FastAPI):
     base_url = os.getenv("PUBLIC_BASE_URL", "")
     if base_url:
         from routers.telegram_relay import register_telegram_webhook
+        # TODO: the return value is ignored — if Telegram webhook registration fails
+        #       (bad token, network blip) the app still starts and silently stops
+        #       relaying manager replies. Log/alert on a False result, and consider
+        #       a bounded retry so a transient failure at boot doesn't disable relay
+        #       for the whole process lifetime.
         await register_telegram_webhook(base_url)
     else:
         print("[startup] PUBLIC_BASE_URL not set — skipping Telegram webhook registration")
@@ -119,6 +124,14 @@ if trusted_hosts:
         allowed_hosts=trusted_hosts,
     )
 
+# TODO: This rate limiter is in-process only. The Dockerfile runs uvicorn with
+#       --workers 4, so each worker keeps its own rate_limit_store and the real
+#       limit becomes RATE_LIMIT_REQUESTS × 4. On Railway with multiple replicas
+#       it's multiplied again. Move shared rate-limit state to Redis (or an
+#       external gateway) before relying on this in production.
+# TODO: rate_limit_store grows unbounded — every distinct client IP is added and
+#       never evicted, so this leaks memory over the process lifetime. Add periodic
+#       eviction of entries whose window has expired (or use a TTL-backed store).
 rate_limit_store = {}
 rate_limit_lock = asyncio.Lock()
 
@@ -136,6 +149,14 @@ async def security_middleware(request: Request, call_next):
             raise HTTPException(status_code=413, detail="Request payload too large")
 
     max_requests, window_seconds = get_rate_limit_settings()
+    # TODO: request.client.host is the immediate peer, which behind Railway's proxy
+    #       (or the bundled nginx) is the proxy IP — so all traffic collapses onto a
+    #       single bucket and one noisy client can rate-limit everyone. Parse the
+    #       left-most X-Forwarded-For entry (validated against a trusted proxy) here.
+    # TODO: this rate limit also applies to /whatsapp/webhook and /telegram/webhook.
+    #       Meta/Telegram deliveries all share provider IPs, so a burst of legitimate
+    #       webhook traffic can trip the 429 and cause dropped messages + retry storms.
+    #       Exempt the webhook routes (or key them differently) from this limiter.
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
 
@@ -179,6 +200,10 @@ app.include_router(telegram_relay_router)
 # ---------------------------------------------------------------------------
 # Health check
 # ---------------------------------------------------------------------------
+# TODO: this is a liveness check only — it always returns 200 even when Supabase,
+#       Telegram, or the WhatsApp API are unreachable. Add a separate readiness
+#       probe that verifies the Supabase connection so orchestrators don't route
+#       traffic to an instance that can't actually serve requests.
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "vanguard-os-api"}

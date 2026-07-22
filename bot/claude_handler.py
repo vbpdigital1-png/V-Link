@@ -23,6 +23,11 @@ _client = AsyncAnthropic(api_key=os.environ.get("ANTHROPIC_API_KEY", ""))
 
 # Model strings — exact, as specified
 _HAIKU_MODEL = "claude-haiku-4-5-20251001"
+# TODO: "claude-sonnet-4-6" is not a valid Anthropic model ID — this string will
+#       cause every converse() call to fail with a 404 model-not-found error and
+#       silently fall back to the "escalate to manager" path. Replace with a real
+#       model ID (e.g. the current claude-sonnet-* release) and pin it the same way
+#       _HAIKU_MODEL is pinned to a dated snapshot.
 _SONNET_MODEL = "claude-sonnet-4-6"
 
 # How many prior conversation turns to send as context for Sonnet
@@ -65,6 +70,9 @@ async def classify_urgency(issue_text: str, context: dict | None = None) -> dict
         Falls back to {"urgent": True, "category": "general", "summary": issue_text[:80]}
         on any error — fail safe to urgent so a real problem isn't silently dropped.
     """
+    # TODO: the `context` parameter is accepted but never used. Either feed relevant
+    #       session context (property type, prior reports) into the prompt to improve
+    #       classification, or drop the parameter to avoid implying it does something.
     try:
         response = await _client.messages.create(
             model=_HAIKU_MODEL,
@@ -74,8 +82,12 @@ async def classify_urgency(issue_text: str, context: dict | None = None) -> dict
                 {"role": "user", "content": issue_text}
             ],
         )
-        import json
+        import json  # TODO: move this import to module top-level (same in converse()).
         raw = response.content[0].text.strip()
+        # TODO: json.loads() assumes the model returns bare JSON, but models often
+        #       wrap output in ```json ... ``` fences despite the instruction not to.
+        #       Strip markdown fences before parsing so a well-formed-but-fenced
+        #       response doesn't fall through to the urgent-by-default error path.
         result = json.loads(raw)
         return {
             "urgent": bool(result.get("urgent", True)),
