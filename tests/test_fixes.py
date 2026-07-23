@@ -12,6 +12,7 @@ These exercise pure/near-pure logic with the Supabase client and Claude calls
 mocked, so they run without network or real credentials.
 """
 
+import json
 import os
 from unittest.mock import MagicMock, patch
 
@@ -107,7 +108,9 @@ def test_parse_json_embedded_object():
 
 
 def test_parse_json_invalid_raises():
-    with pytest.raises(Exception):
+    # Documented to raise json.JSONDecodeError; assert specifically so an unrelated
+    # exception from a future refactor doesn't silently pass this test.
+    with pytest.raises(json.JSONDecodeError):
         claude_handler._parse_json_response("not json at all")
 
 
@@ -145,6 +148,15 @@ def test_lookup_property_ambiguous_returns_none():
     ]
     with patch.object(telegram_relay, "get_supabase_client", return_value=_mock_supabase_returning(rows)):
         assert telegram_relay._lookup_property_by_name("Sea Breeze") is None
+
+
+def test_escape_like_escapes_wildcards():
+    # Backslash first, then the LIKE wildcards, so literal names aren't treated
+    # as patterns by ILIKE.
+    assert telegram_relay._escape_like("Beach_House") == "Beach\\_House"
+    assert telegram_relay._escape_like("50% Off") == "50\\% Off"
+    assert telegram_relay._escape_like("a\\b") == "a\\\\b"
+    assert telegram_relay._escape_like("Plain Name") == "Plain Name"
 
 
 def test_lookup_property_blank_name_returns_none():

@@ -185,8 +185,11 @@ def test_whatsapp_nontext_message_sends_courtesy_notice():
         )
     assert response.status_code == 200
     mock_send.assert_awaited_once()
-    notified_phone = mock_send.call_args[0][0]
+    notified_phone, notified_text = mock_send.call_args[0][0], mock_send.call_args[0][1]
     assert notified_phone == "15551112222"
+    # The guest should get the specific "text only" courtesy message, not just any reply.
+    from routers.whatsapp import _UNSUPPORTED_MESSAGE
+    assert notified_text == _UNSUPPORTED_MESSAGE
 
 
 def test_whatsapp_inbound_message_rejects_bad_signature():

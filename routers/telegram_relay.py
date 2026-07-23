@@ -35,6 +35,7 @@ Matching strategy:
 import hmac
 import os
 import re
+import traceback
 import httpx
 
 from fastapi import APIRouter, Request, Response
@@ -123,7 +124,10 @@ async def _process_update(update: dict) -> None:
     try:
         await _process_update_inner(update)
     except Exception as exc:
+        # Swallow to honour the always-200 contract, but preserve the traceback —
+        # otherwise a failure here is invisible and undiagnosable in production.
         print(f"[telegram_relay] Error processing update ({type(exc).__name__}): {exc}")
+        traceback.print_exc()
 
 
 async def _process_update_inner(update: dict) -> None:
@@ -313,6 +317,16 @@ _PROPERTY_SELECT = (
 )
 
 
+def _escape_like(value: str) -> str:
+    """
+    Escape PostgreSQL LIKE/ILIKE wildcards so guest/manager-supplied text is matched
+    literally. Without this, a property name containing '_' or '%' (or crafted input)
+    would be treated as a wildcard pattern — e.g. "Beach_House" would also match
+    "BeachHouse". Backslash is escaped first since it is the escape character itself.
+    """
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _lookup_property_by_name(name_input: str) -> dict | None:
     """
     Find a property row by name for the APPROVE flow.
@@ -329,13 +343,16 @@ def _lookup_property_by_name(name_input: str) -> dict | None:
     if not name_input:
         return None
 
+    # Escape LIKE wildcards so the name is matched literally, not as a pattern.
+    escaped = _escape_like(name_input)
+
     supabase = get_supabase_client()
     try:
         # 1. Exact case-insensitive match (ilike with no wildcards).
         res = (
             supabase.table("properties")
             .select(_PROPERTY_SELECT)
-            .ilike("property_name", name_input)
+            .ilike("property_name", escaped)
             .eq("is_active", True)
             .limit(2)
             .execute()
@@ -347,7 +364,7 @@ def _lookup_property_by_name(name_input: str) -> dict | None:
             res = (
                 supabase.table("properties")
                 .select(_PROPERTY_SELECT)
-                .ilike("property_name", f"%{name_input}%")
+                .ilike("property_name", f"%{escaped}%")
                 .eq("is_active", True)
                 .limit(2)
                 .execute()

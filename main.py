@@ -85,10 +85,13 @@ async def lifespan(app: FastAPI):
             registered = await register_telegram_webhook(base_url)
             if registered:
                 break
-            wait = 2 ** attempt
-            print(f"[startup] Telegram webhook registration failed "
-                  f"(attempt {attempt}/3) — retrying in {wait}s")
-            await asyncio.sleep(wait)
+            if attempt < 3:
+                # Only back off when another attempt will follow — no point
+                # delaying startup after the final failure.
+                wait = 2 ** attempt
+                print(f"[startup] Telegram webhook registration failed "
+                      f"(attempt {attempt}/3) — retrying in {wait}s")
+                await asyncio.sleep(wait)
         if not registered:
             # Surface loudly: the app still serves traffic, but manager→guest
             # relay is degraded until the webhook registers (e.g. via a redeploy).

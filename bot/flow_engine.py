@@ -401,6 +401,7 @@ async def _handle_unverified_awaiting_approval(supabase, session: dict, phone: s
         except Exception:
             should_renotify = True  # unparseable timestamp — allow a reminder
 
+    sent = False
     if should_renotify:
         chat_id = ctx.get("approving_chat_id") or _get_fallback_telegram_chat_id()
         if chat_id:
@@ -412,18 +413,24 @@ async def _handle_unverified_awaiting_approval(supabase, session: dict, phone: s
                 f"They've messaged again. Reply <b>APPROVE</b> to grant access "
                 f"or <b>DENY</b> to dismiss."
             )
-            await notify_manager_telegram(
+            sent = await notify_manager_telegram(
                 chat_id=chat_id,
                 message=reminder,
                 guest_phone=phone,
                 session_id=session["id"],
             )
-            ctx["approval_requested_at"] = datetime.now(timezone.utc).isoformat()
-            supabase.table("bot_sessions").update(
-                {"context": ctx}
-            ).eq("id", session["id"]).execute()
-            session["context"] = ctx
+            # Only reset the reminder timer when a reminder actually went out, so a
+            # failed send is retried on the guest's next message instead of being
+            # suppressed for another APPROVAL_REMINDER_HOURS window.
+            if sent:
+                ctx["approval_requested_at"] = datetime.now(timezone.utc).isoformat()
+                supabase.table("bot_sessions").update(
+                    {"context": ctx}
+                ).eq("id", session["id"]).execute()
+                session["context"] = ctx
 
+    if sent:
+        # Only claim we re-notified the manager when a reminder was truly delivered.
         reply = (
             "⏳ Thanks for your patience — I've just sent the property manager "
             "another reminder about your access request. They'll respond here as "
