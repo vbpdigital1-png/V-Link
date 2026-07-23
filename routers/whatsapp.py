@@ -116,21 +116,60 @@ async def receive_message(request: Request, background_tasks: BackgroundTasks):
 
     for msg in messages:
         phone = msg.get("phone")
-        text = msg.get("text")
         message_id = msg.get("message_id")
+        msg_type = msg.get("type")
 
-        if not phone or not text or not message_id:
+        if not phone or not message_id:
             continue  # Status updates (read receipts etc.) — skip silently
 
         # -- 3. Deduplication ---------------------------------------------------
+        # Dedup every message type (Meta retries all of them) so a retried
+        # non-text message doesn't trigger a second courtesy reply.
         if _is_duplicate(message_id):
-            continue  # Already processing — skip
+            continue  # Already claimed — skip
 
         # -- 4. Dispatch as background task -------------------------------------
-        background_tasks.add_task(handle_inbound_message, phone, text)
+        if msg_type == "text" and msg.get("text"):
+            # _process_inbound releases the dedup claim if processing fails, so
+            # Meta's retry can re-process instead of the message being lost.
+            background_tasks.add_task(_process_inbound, phone, msg["text"], message_id)
+        else:
+            # Non-text (image, audio, location, interactive, …) — we can't handle
+            # the content yet, but acknowledge so the guest isn't left in silence.
+            background_tasks.add_task(_send_unsupported_notice, phone)
 
     # -- 5. Always return 200 to Meta -------------------------------------------
     return {"status": "ok"}
+
+
+# ===========================================================================
+# Background processing wrappers
+# ===========================================================================
+
+_UNSUPPORTED_MESSAGE = (
+    "👋 Thanks for your message! I can only read *text* messages right now, so I "
+    "wasn't able to open that attachment. Please type your question as text and "
+    "I'll help — or reply *5* to reach the property manager."
+)
+
+
+async def _process_inbound(phone: str, text: str, message_id: str) -> None:
+    """
+    Run the flow engine for one inbound text message. If processing fails, release
+    the dedup claim so Meta's automatic retry gets re-processed instead of being
+    permanently dropped (the dedup row would otherwise mark it "seen" forever).
+    """
+    ok = await handle_inbound_message(phone, text)
+    if not ok:
+        _release_dedup(message_id)
+
+
+async def _send_unsupported_notice(phone: str) -> None:
+    """Tell the guest we only handle text, so non-text inbound isn't ignored silently."""
+    try:
+        await send_whatsapp_message(phone, _UNSUPPORTED_MESSAGE)
+    except Exception as exc:
+        print(f"[whatsapp] Failed to send unsupported-type notice ({type(exc).__name__}): {exc}")
 
 
 # ===========================================================================
@@ -277,9 +316,13 @@ def _verify_signature(request: Request, raw_body: bytes) -> None:
 
 def _is_duplicate(message_id: str) -> bool:
     """
-    Attempt to insert message_id into whatsapp_message_dedup.
+    Claim message_id by inserting it into whatsapp_message_dedup.
     If the insert fails with a unique-constraint violation, it's a duplicate.
     Returns True if duplicate, False if first time seeing this ID.
+
+    Old rows are purged periodically by routers/maintenance.py so this table
+    doesn't grow without bound. The claim is released again by _release_dedup()
+    if downstream processing fails, so a transient error doesn't drop the message.
     """
     supabase = get_supabase_client()
     try:
@@ -296,11 +339,29 @@ def _is_duplicate(message_id: str) -> bool:
         return False
 
 
+def _release_dedup(message_id: str) -> None:
+    """
+    Delete a previously-claimed dedup row so Meta's retry of the same message can
+    be processed again. Called when background processing failed. Best-effort.
+    """
+    supabase = get_supabase_client()
+    try:
+        supabase.table("whatsapp_message_dedup").delete().eq(
+            "message_id", message_id
+        ).execute()
+    except Exception as exc:
+        print(f"[whatsapp] Failed to release dedup claim ({type(exc).__name__}): {exc}")
+
+
 def _extract_messages(payload: dict) -> list[dict]:
     """
     Parse Meta's webhook payload envelope to extract individual messages.
-    Returns a list of {"phone", "text", "message_id"} dicts.
-    Non-text message types (image, audio, etc.) are skipped for v1.
+    Returns a list of {"phone", "type", "text", "message_id", "timestamp"} dicts.
+
+    Text messages carry their body in "text"; non-text types (image, audio,
+    location, interactive, …) are still returned (with type != "text") so the
+    caller can send the guest a courtesy "text only" reply instead of dropping
+    them silently.
     """
     results = []
     try:
@@ -309,11 +370,11 @@ def _extract_messages(payload: dict) -> list[dict]:
                 value = change.get("value", {})
                 messages = value.get("messages", [])
                 for msg in messages:
-                    if msg.get("type") != "text":
-                        continue  # Skip non-text for v1
+                    msg_type = msg.get("type")
                     results.append({
                         "phone": msg.get("from"),
-                        "text": msg.get("text", {}).get("body", ""),
+                        "type": msg_type,
+                        "text": msg.get("text", {}).get("body", "") if msg_type == "text" else "",
                         "message_id": msg.get("id"),
                         "timestamp": msg.get("timestamp"),
                     })

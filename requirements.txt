@@ -1,3 +1,4 @@
+# Runtime dependencies. Test-only tooling lives in requirements-dev.txt.
 fastapi==0.136.0
 uvicorn[standard]==0.44.0
 supabase==2.31.0

@@ -29,6 +29,8 @@ See `.env.example` for the full list and inline descriptions. At minimum:
 - `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` — WhatsApp Cloud API.
 - `WHATSAPP_TEMPLATE_NAME`, `WHATSAPP_TEMPLATE_LANG` — re-engagement template for guests outside the 24h session window.
 - `ANTHROPIC_API_KEY` — Claude (bot conversation + urgency classification).
+- `CLAUDE_HAIKU_MODEL`, `CLAUDE_SONNET_MODEL` — optional model overrides; the code ships with current defaults, so set these only to roll models forward or pin a cheaper model in tests.
+- `GOOGLE_PLACES_API_KEY` — optional; enables live vendor search for urgent problem reports. When unset the bot falls back to the `local_vendors` table, so it's safe to omit.
 - `PUBLIC_BASE_URL` — this deployment's public URL; used on startup to auto-register the Telegram webhook. Leave unset for local dev.
 - `ENVIRONMENT` — set to `development` (or `dev`/`local`) **only for local testing** to bypass missing-secret checks with a warning instead of a hard reject. Unset or `production` (the default) is correct for Railway — do not set this in prod.
 - `ALLOWED_ORIGINS`, `TRUSTED_HOSTS`, `RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW`, `REQUEST_MAX_SIZE`, `ENABLE_DOCS` — production hardening (see `main.py`/`security.py`).

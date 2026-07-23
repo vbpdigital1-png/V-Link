@@ -17,7 +17,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from dotenv import load_dotenv
@@ -78,10 +78,36 @@ async def lifespan(app: FastAPI):
     base_url = os.getenv("PUBLIC_BASE_URL", "")
     if base_url:
         from routers.telegram_relay import register_telegram_webhook
-        await register_telegram_webhook(base_url)
+        # Register with a bounded retry so a transient failure at boot doesn't
+        # silently disable manager-reply relay for the whole process lifetime.
+        registered = False
+        for attempt in range(1, 4):
+            registered = await register_telegram_webhook(base_url)
+            if registered:
+                break
+            if attempt < 3:
+                # Only back off when another attempt will follow — no point
+                # delaying startup after the final failure.
+                wait = 2 ** attempt
+                print(f"[startup] Telegram webhook registration failed "
+                      f"(attempt {attempt}/3) — retrying in {wait}s")
+                await asyncio.sleep(wait)
+        if not registered:
+            # Surface loudly: the app still serves traffic, but manager→guest
+            # relay is degraded until the webhook registers (e.g. via a redeploy).
+            print("[startup] ERROR: Telegram webhook registration failed after 3 "
+                  "attempts — manager reply relay is DEGRADED until re-registered")
     else:
         print("[startup] PUBLIC_BASE_URL not set — skipping Telegram webhook registration")
-    yield
+
+    # Background cleanup of expired dedup / session rows — replaces the missing
+    # pg_cron purge job (see routers/maintenance.py).
+    from routers.maintenance import purge_loop
+    cleanup_task = asyncio.create_task(purge_loop())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
 
 
 app = FastAPI(
@@ -119,8 +145,49 @@ if trusted_hosts:
         allowed_hosts=trusted_hosts,
     )
 
+# In-process fixed-window rate limiter.
+#
+# NOTE: state is per-process. The Dockerfile runs uvicorn with --workers 4, so the
+# effective ceiling is RATE_LIMIT_REQUESTS × workers × replicas. That is acceptable
+# as a coarse abuse-guard (webhook routes are exempt — see below), but if you need a
+# precise global limit, back this with Redis. Set RATE_LIMIT_BACKEND=redis and wire a
+# shared store here; the middleware logic below is otherwise unchanged.
 rate_limit_store = {}
 rate_limit_lock = asyncio.Lock()
+
+# Webhook routes are exempt from IP rate limiting: Meta and Telegram deliver from a
+# small pool of shared provider IPs (further collapsed to one proxy IP behind
+# Railway/nginx), so limiting them by IP would throttle all legitimate webhook
+# traffic at once. Each webhook verifies its own authenticity (HMAC / secret token).
+_RATE_LIMIT_EXEMPT_PREFIXES = ("/whatsapp/webhook", "/telegram/webhook")
+
+
+def _get_client_ip(request: Request) -> str:
+    """
+    Resolve the real client IP for rate limiting.
+
+    Behind Railway's proxy (or the bundled nginx) request.client.host is the proxy,
+    so all callers share one bucket. When TRUSTED_HOSTS is configured (i.e. we're
+    running behind a trusted proxy) prefer the left-most X-Forwarded-For entry, which
+    is the original client. Falls back to the peer address otherwise.
+    """
+    if get_trusted_hosts():
+        forwarded_for = request.headers.get("x-forwarded-for", "")
+        if forwarded_for:
+            return forwarded_for.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _evict_expired(now: float, window_seconds: int) -> None:
+    """Drop rate-limit entries whose window has fully elapsed (prevents unbounded
+    growth as new client IPs are seen over the process lifetime). Caller holds the
+    lock."""
+    expired = [
+        ip for ip, state in rate_limit_store.items()
+        if now - state["window_start"] >= window_seconds
+    ]
+    for ip in expired:
+        del rate_limit_store[ip]
 
 
 @app.middleware("http")
@@ -136,22 +203,29 @@ async def security_middleware(request: Request, call_next):
             raise HTTPException(status_code=413, detail="Request payload too large")
 
     max_requests, window_seconds = get_rate_limit_settings()
-    client_ip = request.client.host if request.client else "unknown"
-    now = time.time()
+    path = request.url.path
+    exempt = path.startswith(_RATE_LIMIT_EXEMPT_PREFIXES)
 
-    async with rate_limit_lock:
-        state = rate_limit_store.get(client_ip)
-        if state is None or now - state["window_start"] >= window_seconds:
-            state = {"count": 0, "window_start": now}
-        state["count"] += 1
-        rate_limit_store[client_ip] = state
-        remaining = max_requests - state["count"]
-        if state["count"] > max_requests:
-            raise HTTPException(status_code=429, detail="Too many requests")
+    remaining = max_requests
+    if not exempt:
+        client_ip = _get_client_ip(request)
+        now = time.time()
+
+        async with rate_limit_lock:
+            _evict_expired(now, window_seconds)
+            state = rate_limit_store.get(client_ip)
+            if state is None or now - state["window_start"] >= window_seconds:
+                state = {"count": 0, "window_start": now}
+            state["count"] += 1
+            rate_limit_store[client_ip] = state
+            remaining = max_requests - state["count"]
+            if state["count"] > max_requests:
+                raise HTTPException(status_code=429, detail="Too many requests")
 
     response = await call_next(request)
-    response.headers["X-RateLimit-Limit"] = str(max_requests)
-    response.headers["X-RateLimit-Remaining"] = str(max(0, remaining))
+    if not exempt:
+        response.headers["X-RateLimit-Limit"] = str(max_requests)
+        response.headers["X-RateLimit-Remaining"] = str(max(0, remaining))
 
     forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme)
     if forwarded_proto.lower() == "https":
@@ -181,7 +255,28 @@ app.include_router(telegram_relay_router)
 # ---------------------------------------------------------------------------
 @app.get("/health")
 async def health():
+    """Liveness probe — process is up and serving. Cheap and dependency-free."""
     return {"status": "ok", "service": "vanguard-os-api"}
+
+
+@app.get("/health/ready")
+async def health_ready(response: Response):
+    """
+    Readiness probe — verifies the app can actually reach its critical dependency
+    (Supabase) with a lightweight query. Returns 503 if the DB is unreachable so an
+    orchestrator won't route traffic to an instance that can't serve requests.
+    """
+    from database import get_supabase_client
+    try:
+        client = get_supabase_client()
+        # Minimal round-trip: count-only query, no rows fetched.
+        await asyncio.to_thread(
+            lambda: client.table("bot_sessions").select("id", count="exact").limit(1).execute()
+        )
+        return {"status": "ready", "database": "ok"}
+    except Exception as exc:
+        response.status_code = 503
+        return {"status": "not_ready", "database": f"unreachable: {type(exc).__name__}"}
 
 
 # ---------------------------------------------------------------------------

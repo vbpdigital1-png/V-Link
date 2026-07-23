@@ -123,12 +123,16 @@ async def verify_guest_by_info(
     property_input: str, guest_name: str, booking_phone: str | None
 ) -> dict:
     """
-    Secondary verification by property name + guest name (+ optional phone).
+    Secondary verification by property name + guest name + optional booking phone.
+
+    When booking_phone is supplied it is normalised and required to match the
+    reservation's phone_number, so property + name alone can't cross-match two
+    guests with similar names at the same property.
     Returns the same dict shape as verify_guest_by_phone.
     """
     supabase = get_supabase_client()
     try:
-        res = (
+        query = (
             supabase.table("reservations")
             .select(
                 "id, guest_name, phone_number, check_in_date, check_out_date, "
@@ -140,7 +144,12 @@ async def verify_guest_by_info(
             .in_("status", ["confirmed", "checked_in"])
             .ilike("guest_name", f"%{guest_name}%")
             .filter("properties.property_name", "ilike", f"%{property_input}%")
-            .order("check_in_date", desc=True)
+        )
+        # Tighten identity proof: require the booking phone to match when given.
+        if booking_phone:
+            query = query.eq("phone_number", _normalise_phone(booking_phone))
+        res = (
+            query.order("check_in_date", desc=True)
             .limit(1)
             .execute()
         )

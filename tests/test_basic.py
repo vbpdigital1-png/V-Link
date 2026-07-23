@@ -1,8 +1,13 @@
+# This module covers routing/auth at the HTTP edge. Unit tests for the core bot
+# logic — flow_engine menu parsing + converse-history dedup, claude_handler JSON
+# parsing, telegram_relay property lookup, and fail-closed webhook secret checks —
+# live in tests/test_fixes.py. Remaining gaps worth adding over time: escalation
+# cooldown, session expiry/reset, and the full STOP/START opt-out path.
 import hashlib
 import hmac
 import json
 import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -47,6 +52,26 @@ def test_protected_route_authorized_with_api_key():
 def test_docs_reachable_when_enabled():
     response = client.get("/docs")
     assert response.status_code in (200, 404)
+
+
+def test_health_liveness():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+def test_health_readiness_ok_when_db_reachable():
+    with patch("database.get_supabase_client", return_value=mock_supabase):
+        response = client.get("/health/ready")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ready"
+
+
+def test_health_readiness_503_when_db_unreachable():
+    with patch("database.get_supabase_client", side_effect=RuntimeError("no db")):
+        response = client.get("/health/ready")
+    assert response.status_code == 503
+    assert response.json()["status"] == "not_ready"
 
 
 def test_whatsapp_verify_webhook_handshake():
@@ -102,7 +127,10 @@ def test_whatsapp_inbound_message_dispatches_background_task():
         digestmod=hashlib.sha256,
     ).hexdigest()
 
-    with patch("routers.whatsapp.handle_inbound_message") as mock_handler:
+    # Inbound text is now dispatched through _process_inbound (which releases the
+    # dedup claim on failure), so handle_inbound_message is awaited inside it.
+    with patch("routers.whatsapp.handle_inbound_message", new_callable=AsyncMock) as mock_handler:
+        mock_handler.return_value = True
         response = client.post(
             "/whatsapp/webhook",
             content=body,
@@ -112,7 +140,56 @@ def test_whatsapp_inbound_message_dispatches_background_task():
             },
         )
     assert response.status_code == 200
-    mock_handler.assert_called_once_with("15559876543", "Hello")
+    mock_handler.assert_awaited_once_with("15559876543", "Hello")
+
+
+def test_whatsapp_nontext_message_sends_courtesy_notice():
+    # Non-text inbound (e.g. an image) must not be dropped silently — the guest
+    # should get a "text only" courtesy reply.
+    payload = {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "messages": [
+                                {
+                                    "type": "image",
+                                    "from": "15551112222",
+                                    "id": "wamid.img999",
+                                    "image": {"id": "media-1"},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+    body = json.dumps(payload).encode()
+    signature = hmac.new(
+        key=os.environ["WHATSAPP_APP_SECRET"].encode(),
+        msg=body,
+        digestmod=hashlib.sha256,
+    ).hexdigest()
+
+    with patch("routers.whatsapp.send_whatsapp_message", new_callable=AsyncMock) as mock_send:
+        mock_send.return_value = True
+        response = client.post(
+            "/whatsapp/webhook",
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Hub-Signature-256": f"sha256={signature}",
+            },
+        )
+    assert response.status_code == 200
+    mock_send.assert_awaited_once()
+    notified_phone, notified_text = mock_send.call_args[0][0], mock_send.call_args[0][1]
+    assert notified_phone == "15551112222"
+    # The guest should get the specific "text only" courtesy message, not just any reply.
+    from routers.whatsapp import _UNSUPPORTED_MESSAGE
+    assert notified_text == _UNSUPPORTED_MESSAGE
 
 
 def test_whatsapp_inbound_message_rejects_bad_signature():

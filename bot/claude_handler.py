@@ -15,18 +15,49 @@ All Claude API calls live here. Two models, two responsibilities:
 Security: ANTHROPIC_API_KEY is read from env and NEVER logged.
 """
 
+import json
 import os
 from anthropic import AsyncAnthropic
 
 # Initialise client once at module load — key read from env, not stored in logs
 _client = AsyncAnthropic(api_key=os.environ.get("ANTHROPIC_API_KEY", ""))
 
-# Model strings — exact, as specified
-_HAIKU_MODEL = "claude-haiku-4-5-20251001"
-_SONNET_MODEL = "claude-sonnet-4-6"
+# Model strings — pinned to real, current Anthropic model IDs.
+# Both are overridable via env so the models can be rolled forward without a code
+# change (and so tests can pin a cheap model).
+_HAIKU_MODEL = os.getenv("CLAUDE_HAIKU_MODEL", "claude-haiku-4-5-20251001")
+_SONNET_MODEL = os.getenv("CLAUDE_SONNET_MODEL", "claude-sonnet-4-5")
 
 # How many prior conversation turns to send as context for Sonnet
 _CONVERSE_HISTORY_LIMIT = 10
+
+
+def _parse_json_response(raw: str) -> dict:
+    """
+    Parse a JSON object from a model response, tolerating markdown code fences.
+
+    The prompts instruct the model to reply with bare JSON, but models often
+    still wrap the payload in ```json ... ``` fences. Strip a leading/trailing
+    fence before parsing so a well-formed-but-fenced response isn't discarded.
+    Raises json.JSONDecodeError (or ValueError) if no JSON object can be found.
+    """
+    text = raw.strip()
+    if text.startswith("```"):
+        # Drop the opening fence line (``` or ```json) and any closing fence.
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+        text = text.strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        # Last resort: extract the outermost {...} span and parse that.
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            return json.loads(text[start:end + 1])
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -57,26 +88,30 @@ async def classify_urgency(issue_text: str, context: dict | None = None) -> dict
 
     Args:
         issue_text: The guest's raw message describing the problem.
-        context:    Optional session context dict (not currently sent to Claude
-                    to keep the prompt minimal and tokens low).
+        context:    Optional session context dict. The property name is passed to
+                    the model as light grounding; sensitive fields (WiFi password,
+                    etc.) are never included.
 
     Returns:
         {"urgent": bool, "category": str, "summary": str}
         Falls back to {"urgent": True, "category": "general", "summary": issue_text[:80]}
         on any error — fail safe to urgent so a real problem isn't silently dropped.
     """
+    # Ground the classifier with only non-sensitive context (property name).
+    user_content = issue_text
+    if context and context.get("property_name"):
+        user_content = f"[Property: {context['property_name']}]\n{issue_text}"
+
     try:
         response = await _client.messages.create(
             model=_HAIKU_MODEL,
             max_tokens=128,
             system=_URGENCY_SYSTEM,
             messages=[
-                {"role": "user", "content": issue_text}
+                {"role": "user", "content": user_content}
             ],
         )
-        import json
-        raw = response.content[0].text.strip()
-        result = json.loads(raw)
+        result = _parse_json_response(response.content[0].text)
         return {
             "urgent": bool(result.get("urgent", True)),
             "category": result.get("category", "general"),
@@ -179,15 +214,13 @@ async def converse(
     messages = _sanitize_message_history(messages)
 
     try:
-        import json
         response = await _client.messages.create(
             model=_SONNET_MODEL,
             max_tokens=512,
             system=system_prompt,
             messages=messages,
         )
-        raw = response.content[0].text.strip()
-        result = json.loads(raw)
+        result = _parse_json_response(response.content[0].text)
         return {
             "reply": result.get("reply", "I'm looking into that for you."),
             "should_escalate": bool(result.get("should_escalate", False)),

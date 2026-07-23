@@ -33,9 +33,9 @@ Matching strategy:
 """
 
 import hmac
-import html
 import os
 import re
+import traceback
 import httpx
 
 from fastapi import APIRouter, Request, Response
@@ -113,7 +113,24 @@ def _verify_telegram_secret(request: Request) -> bool:
 
 
 async def _process_update(update: dict) -> None:
-    """Extract the manager's reply and forward it to the guest on WhatsApp."""
+    """
+    Extract the manager's reply and forward it to the guest on WhatsApp.
+
+    Wraps all processing so that a raised exception (e.g. a Supabase call in
+    _approve_guest / _find_session_by_phone) is logged but never propagates —
+    telegram_webhook() must always return 200 or Telegram will retry the update
+    and, for APPROVE, could re-grant access twice.
+    """
+    try:
+        await _process_update_inner(update)
+    except Exception as exc:
+        # Swallow to honour the always-200 contract, but preserve the traceback —
+        # otherwise a failure here is invisible and undiagnosable in production.
+        print(f"[telegram_relay] Error processing update ({type(exc).__name__}): {exc}")
+        traceback.print_exc()
+
+
+async def _process_update_inner(update: dict) -> None:
     message = update.get("message")
     if not message:
         return  # Not a message update (could be edited_message, callback_query, etc.)
@@ -294,28 +311,78 @@ async def _approve_guest(update: dict, guest_phone: str, manager_text: str) -> N
     print(f"[telegram_relay] Guest approved by manager — access granted (phone masked)")
 
 
+_PROPERTY_SELECT = (
+    "id, property_name, wifi_name, wifi_password, check_in_instructions, "
+    "manager_id, managers(telegram_chat_id)"
+)
+
+
+def _escape_like(value: str) -> str:
+    """
+    Escape PostgreSQL LIKE/ILIKE wildcards so guest/manager-supplied text is matched
+    literally. Without this, a property name containing '_' or '%' (or crafted input)
+    would be treated as a wildcard pattern — e.g. "Beach_House" would also match
+    "BeachHouse". Backslash is escaped first since it is the escape character itself.
+    """
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _lookup_property_by_name(name_input: str) -> dict | None:
     """
-    Find a property row by name (case-insensitive partial match).
-    Also joins managers to get telegram_chat_id.
-    Returns the property row dict or None.
+    Find a property row by name for the APPROVE flow.
+
+    Because a wrong match leaks another unit's WiFi/check-in details, this refuses
+    to guess: it tries an exact case-insensitive match first, then a contains match
+    only as a fallback, and returns None if the name is blank or matches more than
+    one property (the manager is then asked to disambiguate rather than binding the
+    guest to an arbitrary "first" row).
+
+    Also joins managers to get telegram_chat_id. Returns the property row or None.
     """
+    name_input = (name_input or "").strip()
+    if not name_input:
+        return None
+
+    # Escape LIKE wildcards so the name is matched literally, not as a pattern.
+    escaped = _escape_like(name_input)
+
     supabase = get_supabase_client()
     try:
+        # 1. Exact case-insensitive match (ilike with no wildcards).
         res = (
             supabase.table("properties")
-            .select("id, property_name, wifi_name, wifi_password, check_in_instructions, manager_id, managers(telegram_chat_id)")
-            .ilike("property_name", f"%{name_input}%")
+            .select(_PROPERTY_SELECT)
+            .ilike("property_name", escaped)
             .eq("is_active", True)
-            .limit(1)
+            .limit(2)
             .execute()
         )
-        if res.data:
-            row = res.data[0]
-            mgr = row.pop("managers", {}) or {}
-            row["telegram_chat_id"] = mgr.get("telegram_chat_id")
-            return row
-        return None
+        rows = res.data or []
+
+        # 2. Fall back to a contains match only if the exact match found nothing.
+        if not rows:
+            res = (
+                supabase.table("properties")
+                .select(_PROPERTY_SELECT)
+                .ilike("property_name", f"%{escaped}%")
+                .eq("is_active", True)
+                .limit(2)
+                .execute()
+            )
+            rows = res.data or []
+
+        if len(rows) != 1:
+            if len(rows) > 1:
+                print(
+                    f"[telegram_relay] Ambiguous property name matched "
+                    f"{len(rows)}+ properties — refusing to guess for APPROVE"
+                )
+            return None
+
+        row = rows[0]
+        mgr = row.pop("managers", {}) or {}
+        row["telegram_chat_id"] = mgr.get("telegram_chat_id")
+        return row
     except Exception as exc:
         print(f"[telegram_relay] Property lookup failed: {exc}")
         return None
